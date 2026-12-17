@@ -91,6 +91,17 @@ OCI evidence layers. Its Cosign installer and ORAS image are pinned. Keep
 `ACTIONS_STEP_DEBUG` and shell tracing disabled for secret-handling workflows;
 do not print inputs or API request/response bodies in your own steps.
 
+## Private RobotsCI E2E only
+
+The staging fixture `RobotsCI/robots-release-e2e` uses
+`harbor.hold404.com/robotsci/robots-release-e2e:<tag>`, `harbor-username`
+and `harbor-token` instead of Docker Hub inputs. Do not distribute the project
+robot to customers. Only the fixed dev API may receive the short-lived
+repository bearer (`harbor$e2e`), not the robot secret. Harbor can grant
+both push and pull for up to 30 minutes. Anonymous access or extra repository
+grants block publication or finalization. This staging extension requires the
+matching backend; it is not part of the generated customer schema or v1.
+
 ## Development
 
 The publisher uses Python's standard library. Run behavioral tests with:

@@ -23,14 +23,20 @@ inputs:
     description: Minimum compatible Robot agent version.
     required: true
   oci-artifact-reference:
-    description: Docker Hub tag for the four-layer evidence manifest (docker.io/namespace/repository:tag).
+    description: Evidence manifest tag (customer Docker Hub or the restricted RobotsCI Harbor E2E repository).
     required: true
   dockerhub-username:
     description: Docker Hub user with access to the dedicated evidence repository.
-    required: true
+    required: false
   dockerhub-token:
     description: Scoped Docker Hub publishing token; forwarded only for request-scoped private evidence verification.
-    required: true
+    required: false
+  harbor-username:
+    description: RobotsCI E2E only; Harbor robot name.
+    required: false
+  harbor-token:
+    description: RobotsCI E2E only; never forwarded to the API.
+    required: false
 outputs:
   release-id:
     description: Original opaque candidate ID.
@@ -65,6 +71,8 @@ runs:
         INPUT_TARGET_ARCHITECTURE: ${{ inputs.target-architecture }}
         INPUT_MIN_AGENT_VERSION: ${{ inputs.min-agent-version }}
         INPUT_OCI_ARTIFACT_REFERENCE: ${{ inputs.oci-artifact-reference }}
+        INPUT_HARBOR_USERNAME: ${{ inputs.harbor-username }}
+        INPUT_HARBOR_TOKEN: ${{ inputs.harbor-token }}
         INPUT_DOCKERHUB_USERNAME: ${{ inputs.dockerhub-username }}
         INPUT_DOCKERHUB_TOKEN: ${{ inputs.dockerhub-token }}
       run: python3 "$GITHUB_ACTION_PATH/scripts/publish.py"
