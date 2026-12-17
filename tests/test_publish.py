@@ -126,6 +126,50 @@ class PublishTests(unittest.TestCase):
         path = self.root / "outputs"
         return path.read_text() if path.exists() else ""
 
+    def harbor(self):
+        self.env.update(INPUT_OCI_ARTIFACT_REFERENCE=publisher.E2E_IMAGE + ":release-1",
+                        INPUT_HARBOR_USERNAME="robot$test", INPUT_HARBOR_TOKEN="ROBOT_SECRET",
+                        GITHUB_REPOSITORY="RobotsCI/robots-release-e2e", INPUT_API_BASE_URL="https://api.robots.hold404.com")
+        self.providers.accepted_ref = publisher.E2E_IMAGE + "@sha256:" + "d" * 64
+        return self.instance()
+
+    def test_harbor_finalizes_with_short_lived_repository_token(self):
+        instance = self.harbor()
+        with patch.object(instance, "harbor_token", side_effect=["anonymous", "repository-bearer"]) as token:
+            instance.publish()
+        self.assertEqual([c.args for c in token.call_args_list], [(False,), (True,)])
+        finalize, = [r for r in self.providers.requests if r.full_url.endswith("/finalize")]
+        self.assertEqual(json.loads(finalize.data)["registry_credentials"],
+                         {"username": "harbor$e2e", "token": "repository-bearer"})
+        self.assertFalse(any(b"ROBOT_SECRET" in r.data for r in self.providers.requests if isinstance(r.data, bytes)))
+        login, = [args for args, _ in self.providers.commands if "login" in args]
+        self.assertIn(publisher.HARBOR, login)
+
+    def test_harbor_rejects_other_api_registry_and_repository(self):
+        self.harbor()
+        for key, value in (("INPUT_API_BASE_URL", "https://api.example"),
+                           ("INPUT_OCI_ARTIFACT_REFERENCE", publisher.E2E_IMAGE + "-other:tag"),
+                           ("GITHUB_REPOSITORY", "customer/robot")):
+            with patch.dict(self.env, {key: value}), self.assertRaises(publisher.Failure):
+                self.instance()
+
+    def test_harbor_validates_grants_and_anonymous_denial(self):
+        instance = self.harbor()
+        grant = {"type": "repository", "name": publisher.E2E_REPO, "actions": ["pull", "push"]}
+        for authenticated, grants, valid in ((True, [grant], True), (False, [grant], False),
+                                              (False, [dict(grant, actions=[])], True),
+                                              (True, [grant, grant], False), (True, [dict(grant, name="other")], False)):
+            claims = {"access": grants, "exp": int(publisher.time.time()) + 600}
+            payload = publisher.base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            token = "header." + payload + ".signature"
+            with patch.object(instance, "request_json", return_value={"token": token}) as request:
+                if valid:
+                    self.assertEqual(instance.harbor_token(authenticated), token)
+                else:
+                    with self.assertRaises(publisher.Failure):
+                        instance.harbor_token(authenticated)
+                self.assertEqual(request.call_args.args[0].has_header("Authorization"), authenticated)
+
     def test_arm64_publication_preserves_built_bytes_and_accepts_retained_reference(self):
         sbom_bytes = (self.checkout / "sbom.json").read_bytes()
         result = self.instance().publish()
@@ -347,7 +391,8 @@ class ActionMetadataTests(unittest.TestCase):
     def test_composite_inputs_outputs_and_shell(self):
         action = yaml.safe_load((SCRIPT.parents[1] / "action.yml").read_text())
         self.assertEqual(action["runs"]["using"], "composite")
-        self.assertTrue(all(value["required"] for value in action["inputs"].values()))
+        self.assertEqual({key for key, value in action["inputs"].items() if not value["required"]},
+                         {"dockerhub-username", "dockerhub-token", "harbor-username", "harbor-token"})
         self.assertEqual(set(action["outputs"]), {"release-id", "status", "artifact-sha256", "sbom-sha256", "oci-evidence-reference"})
         for step in action["runs"]["steps"]:
             if "uses" in step:

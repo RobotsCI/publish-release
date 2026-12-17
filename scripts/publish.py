@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -24,6 +25,9 @@ MAX_OBJECT = 5_368_709_120
 MAX_JSON = 65_536
 RETRIES = 3
 ORAS = "ghcr.io/oras-project/oras@sha256:a3ce6b38d4c510ea9fdc0449b942ea44fb790f157e79b5e7e30b1e7460fe5579"
+HARBOR = "harbor.hold404.com"
+E2E_REPO = "robotsci/robots-release-e2e"
+E2E_IMAGE = HARBOR + "/" + E2E_REPO
 OCI = re.compile(r"docker\.io/[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._/-]{0,191}@sha256:[a-f0-9]{64}")
 VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -103,14 +107,27 @@ class Publisher:
         if not re.fullmatch(r"[A-Za-z0-9._:/-]{1,256}", self.audience):
             raise Failure("invalid OIDC audience")
         self.tag = self.required("INPUT_OCI_ARTIFACT_REFERENCE")
-        if not re.fullmatch(r"docker\.io/[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._/-]{0,191}:[a-z0-9][a-z0-9._-]{0,127}", self.tag):
-            raise Failure("invalid Docker Hub evidence reference")
-        self.username = self.required("INPUT_DOCKERHUB_USERNAME")
-        self.secret = self.required("INPUT_DOCKERHUB_TOKEN")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", self.username):
-            raise Failure("invalid Docker Hub username")
+        self.harbor = self.tag.startswith(E2E_IMAGE + ":")
+        if not self.harbor and (self.env.get("INPUT_HARBOR_TOKEN") or self.env.get("GITHUB_REPOSITORY") == "RobotsCI/robots-release-e2e"):
+            raise Failure("Harbor credentials and staging fixture require the dedicated repository")
+        if self.harbor:
+            if (self.api != "https://api.robots.hold404.com" or self.env.get("GITHUB_REPOSITORY") != "RobotsCI/robots-release-e2e"
+                    or not re.fullmatch(re.escape(E2E_IMAGE) + r":[a-z0-9][a-z0-9._-]{0,127}", self.tag)):
+                raise Failure("invalid Harbor E2E destination")
+            self.username = self.required("INPUT_HARBOR_USERNAME")
+            self.secret = self.required("INPUT_HARBOR_TOKEN")
+            if not re.fullmatch(r"robot\$[a-z0-9_-]{1,63}", self.username):
+                raise Failure("invalid Harbor robot")
+        else:
+            if not re.fullmatch(r"docker\.io/[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._/-]{0,191}:[a-z0-9][a-z0-9._-]{0,127}", self.tag):
+                raise Failure("invalid Docker Hub evidence reference")
+            self.username = self.required("INPUT_DOCKERHUB_USERNAME")
+            self.secret = self.required("INPUT_DOCKERHUB_TOKEN")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", self.username):
+                raise Failure("invalid Docker Hub username")
+        self.reference_pattern = re.compile(re.escape(E2E_IMAGE) + r"@sha256:[a-f0-9]{64}") if self.harbor else OCI
         if not 1 <= len(self.secret) <= 4096 or any(ord(c) < 33 or ord(c) > 126 for c in self.secret):
-            raise Failure("invalid Docker Hub token")
+            raise Failure("invalid registry token")
         for name, shape in (("GITHUB_REPOSITORY_ID", r"[1-9][0-9]{0,19}"),
                             ("GITHUB_RUN_ID", r"[1-9][0-9]{0,19}"),
                             ("GITHUB_SHA", r"[a-f0-9]{40,64}")):
@@ -168,7 +185,7 @@ class Publisher:
         try:
             result = subprocess.run(arguments, input=input, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, check=False, timeout=300,
-                                    env={k: v for k, v in self.env.items() if k != "INPUT_DOCKERHUB_TOKEN"})
+                                    env={k: v for k, v in self.env.items() if k not in ("INPUT_DOCKERHUB_TOKEN", "INPUT_HARBOR_TOKEN")})
         except (OSError, subprocess.TimeoutExpired):
             raise Failure("evidence tool unavailable or timed out") from None
         if result.returncode != 0:
@@ -193,7 +210,7 @@ class Publisher:
                 raise Failure("invalid signing bundle")
         config = self.work / "docker-config"
         config.mkdir(mode=0o700)
-        self.command(["docker", "--config", str(config), "login", "docker.io", "--username", self.username,
+        self.command(["docker", "--config", str(config), "login", HARBOR if self.harbor else "docker.io", "--username", self.username,
                       "--password-stdin"], input=self.secret.encode())
         raw = self.command(["docker", "run", "--rm", "--platform", "linux/amd64", "--user", f"{os.getuid()}:{os.getgid()}",
                             "--volume", f"{config}:/docker-config:ro", "--volume", f"{self.work}:/evidence:ro",
@@ -249,11 +266,36 @@ class Publisher:
             time.sleep(retry_delay(delay))
         raise Failure("publication dependency unavailable after bounded retries")
 
+    def harbor_token(self, authenticated):
+        # The trusted HTTPS endpoint may issue both robot actions even for pull.
+        # Reject broader grants before forwarding the short-lived bearer to dev.
+        url = "https://" + HARBOR + "/service/token?" + urlencode({
+            "service": "harbor-registry", "scope": "repository:" + E2E_REPO + ":pull"})
+        request = Request(url)
+        if authenticated:
+            basic = base64.b64encode((self.username + ":" + self.secret).encode()).decode()
+            request.add_header("Authorization", "Basic " + basic)
+        try:
+            token = self.request_json(request)["token"]
+            if not re.fullmatch(r"[\w-]+\.[\w-]+\.[\w-]+", token, re.ASCII) or len(token) > 4096:
+                raise ValueError()
+            claims = checked_json(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
+            grant, = claims["access"]
+            actions = grant["actions"]
+            if (grant["type"] != "repository" or grant["name"] != E2E_REPO
+                    or not isinstance(actions, list) or not 0 < claims["exp"] - time.time() <= 1800
+                    or (authenticated and set(actions) not in ({"pull"}, {"pull", "push"}))
+                    or (not authenticated and actions)):
+                raise ValueError()
+            return token
+        except (KeyError, ValueError, TypeError, HTTPError, URLError):
+            raise Failure("Harbor visibility or token scope check failed") from None
+
     def candidate(self, response):
         try:
             data = response["data"]
             if (not IDENTIFIER.fullmatch(data["id"]) or data["status"] not in ("UPLOADING", "VALIDATING", "READY_TO_SIGN", "REJECTED")
-                    or not OCI.fullmatch(data["oci_evidence_reference"])):
+                    or not self.reference_pattern.fullmatch(data["oci_evidence_reference"])):
                 raise ValueError()
             if (data["status"] == "UPLOADING") != ("uploads" in data):
                 raise ValueError()
@@ -301,6 +343,8 @@ class Publisher:
 
     def publish(self):
         self.prepare()
+        if self.harbor:
+            self.harbor_token(False)
         reference = self.evidence()
         body = {"release_kind": "application", "release_version": self.version,
                 "target": {"os": "linux", "architectures": [self.arch], "min_agent_version": self.minimum, "hardware_constraint_ids": []},
@@ -320,9 +364,11 @@ class Publisher:
                     raise Failure("uploads could not be reconciled within bounded retries") from None
                 time.sleep(retry_delay(self.upload_retry_after))
         if data["status"] not in ("READY_TO_SIGN", "REJECTED"):
+            credentials = ({"username": "harbor$e2e", "token": self.harbor_token(True)} if self.harbor
+                           else {"username": self.username, "token": self.secret})
             for attempt in range(RETRIES):
                 result = self.api_request(f'/api/v1/github/release-ingestions/{data["id"]}/finalize',
-                                          {"registry_credentials": {"username": self.username, "token": self.secret}}, self.final_key)
+                                          {"registry_credentials": credentials}, self.final_key)
                 try:
                     terminal = result["data"]
                     if terminal["id"] != data["id"] or terminal["status"] not in ("VALIDATING", "READY_TO_SIGN", "REJECTED"):
